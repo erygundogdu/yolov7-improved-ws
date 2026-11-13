@@ -804,12 +804,12 @@ class ComputeLossOTA:
                 matching_targets[i] = torch.cat(matching_targets[i], dim=0)
                 matching_anchs[i] = torch.cat(matching_anchs[i], dim=0)
             else:
-                matching_bs[i] = torch.tensor([], device='cuda:0', dtype=torch.int64)
-                matching_as[i] = torch.tensor([], device='cuda:0', dtype=torch.int64)
-                matching_gjs[i] = torch.tensor([], device='cuda:0', dtype=torch.int64)
-                matching_gis[i] = torch.tensor([], device='cuda:0', dtype=torch.int64)
-                matching_targets[i] = torch.tensor([], device='cuda:0', dtype=torch.int64)
-                matching_anchs[i] = torch.tensor([], device='cuda:0', dtype=torch.int64)
+                matching_bs[i] = torch.empty(0, device=device, dtype=torch.int64)
+                matching_as[i] = torch.empty(0, device=device, dtype=torch.int64)
+                matching_gjs[i] = torch.empty(0, device=device, dtype=torch.int64)
+                matching_gis[i] = torch.empty(0, device=device, dtype=torch.int64)
+                matching_targets[i] = targets.new_empty((0, 6))
+                matching_anchs[i] = self.anchors[i].new_empty((0, 2))
 
         return matching_bs, matching_as, matching_gjs, matching_gis, matching_targets, matching_anchs           
 

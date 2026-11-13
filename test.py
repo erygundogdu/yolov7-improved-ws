@@ -11,6 +11,8 @@ from tqdm import tqdm
 
 from models.experimental import attempt_load
 from utils.datasets import create_dataloader
+from utils.patch_datasets import create_patch_dataloader
+from utils.slicing import sliced_predictions
 from utils.general import coco80_to_coco91_class, check_dataset, check_file, check_img_size, check_requirements, \
     box_iou, non_max_suppression, scale_coords, xyxy2xywh, xywh2xyxy, set_logging, increment_path, colorstr
 from utils.metrics import ap_per_class, ConfusionMatrix
@@ -87,7 +89,15 @@ def test(data,
          trace=False,
          is_coco=False,
          v5_metric=False,
-         small_size=None):
+         small_size=None,
+         sahi=None):
+    if sahi is not None:
+        stride = max(int(model.stride.max()), 32) if model is not None else 32
+        if sahi <= 0 or sahi % stride:
+            raise ValueError(f'--sahi must be a positive multiple of model stride {stride}')
+        if save_hybrid:
+            raise ValueError('--save-hybrid is not supported with sliced evaluation')
+        imgsz = sahi
     if small_size is not None and (not np.isfinite(small_size) or small_size <= 0):
         raise ValueError('small_size must be a positive finite pixel size')
     # Initialize/load model and set device
@@ -106,6 +116,8 @@ def test(data,
         # Load model
         model = attempt_load(weights, map_location=device)  # load FP32 model
         gs = max(int(model.stride.max()), 32)  # grid size (max stride)
+        if sahi is not None and sahi % gs:
+            raise ValueError(f'--sahi must be a multiple of model stride {gs}')
         imgsz = check_img_size(imgsz, s=gs)  # check img_size
         
         if trace:
@@ -129,15 +141,19 @@ def test(data,
 
     # Logging
     log_imgs = 0
-    if wandb_logger and wandb_logger.wandb:
+    if wandb_logger and wandb_logger.wandb and sahi is None:
         log_imgs = min(wandb_logger.log_imgs, 100)
     # Dataloader
     if not training:
         if device.type != 'cpu':
             model(torch.zeros(1, 3, imgsz, imgsz).to(device).type_as(next(model.parameters())))  # run once
         task = opt.task if opt.task in ('train', 'val', 'test') else 'val'  # path to train/val/test images
-        dataloader = create_dataloader(data[task], imgsz, batch_size, gs, opt, pad=0.5, rect=True,
-                                       prefix=colorstr(f'{task}: '))[0]
+        if sahi is not None:
+            dataloader = create_patch_dataloader(data[task], sahi, 1, gs, opt,
+                                                prefix=colorstr(f'{task}: '))[0]
+        else:
+            dataloader = create_dataloader(data[task], imgsz, batch_size, gs, opt, pad=0.5, rect=True,
+                                           prefix=colorstr(f'{task}: '))[0]
 
     if v5_metric:
         print("Testing with YOLOv5 AP metric...")
@@ -152,27 +168,34 @@ def test(data,
     jdict, stats, ap, ap_class, wandb_images = [], [], [], [], []
     small_stats = [[] for _ in range(niou)]
     for batch_i, (img, targets, paths, shapes) in enumerate(tqdm(dataloader, desc=s)):
-        img = img.to(device, non_blocking=True)
-        img = img.half() if half else img.float()  # uint8 to fp16/32
-        img /= 255.0  # 0 - 255 to 0.0 - 1.0
+        if sahi is None:
+            img = img.to(device, non_blocking=True)
+            img = img.half() if half else img.float()  # uint8 to fp16/32
+            img /= 255.0  # 0 - 255 to 0.0 - 1.0
         targets = targets.to(device)
         nb, _, height, width = img.shape  # batch size, channels, height, width
 
         with torch.no_grad():
             # Run model
             t = time_synchronized()
-            out, train_out = model(img, augment=augment)  # inference and training outputs
+            if sahi is not None:
+                out = [sliced_predictions(model, original, sahi, device, half,
+                                          conf_thres, iou_thres, augment) for original in img]
+                train_out = None
+            else:
+                out, train_out = model(img, augment=augment)  # inference and training outputs
             t0 += time_synchronized() - t
 
             # Compute loss
-            if compute_loss:
+            if compute_loss and sahi is None:
                 loss += compute_loss([x.float() for x in train_out], targets)[1][:3]  # box, obj, cls
 
             # Run NMS
             targets[:, 2:] *= torch.Tensor([width, height, width, height]).to(device)  # to pixels
             lb = [targets[targets[:, 0] == i, 1:] for i in range(nb)] if save_hybrid else []  # for autolabelling
             t = time_synchronized()
-            out = non_max_suppression(out, conf_thres=conf_thres, iou_thres=iou_thres, labels=lb, multi_label=True)
+            if sahi is None:
+                out = non_max_suppression(out, conf_thres=conf_thres, iou_thres=iou_thres, labels=lb, multi_label=True)
             t1 += time_synchronized() - t
 
         # Statistics per image
@@ -220,7 +243,8 @@ def test(data,
                                  "domain": "pixel"} for *xyxy, conf, cls in pred.tolist()]
                     boxes = {"predictions": {"box_data": box_data, "class_labels": names}}  # inference-space
                     wandb_images.append(wandb_logger.wandb.Image(img[si], boxes=boxes, caption=path.name))
-            wandb_logger.log_training_progress(predn, path, names) if wandb_logger and wandb_logger.wandb_run else None
+            if wandb_logger and wandb_logger.wandb_run and sahi is None:
+                wandb_logger.log_training_progress(predn, path, names)
 
             # Append to pycocotools JSON dictionary
             if save_json:
@@ -271,7 +295,7 @@ def test(data,
             stats.append((correct.cpu(), pred[:, 4].cpu(), pred[:, 5].cpu(), tcls))
 
         # Plot images
-        if plots and batch_i < 3:
+        if plots and batch_i < 3 and sahi is None:
             f = save_dir / f'test_batch{batch_i}_labels.jpg'  # labels
             Thread(target=plot_images, args=(img, targets, paths, f, names), daemon=True).start()
             f = save_dir / f'test_batch{batch_i}_pred.jpg'  # predictions
@@ -345,7 +369,6 @@ def test(data,
         print('\nEvaluating pycocotools mAP... saving %s...' % pred_json)
         with open(pred_json, 'w') as f:
             json.dump(jdict, f)
-
         try:  # https://github.com/cocodataset/cocoapi/blob/master/PythonAPI/pycocoEvalDemo.ipynb
             from pycocotools.coco import COCO
             from pycocotools.cocoeval import COCOeval
@@ -379,6 +402,8 @@ if __name__ == '__main__':
     parser.add_argument('--data', type=str, default='data/coco.yaml', help='*.data path')
     parser.add_argument('--batch-size', type=int, default=6, help='size of each image batch')
     parser.add_argument('--img-size', type=int, default=640, help='inference size (pixels)')
+    parser.add_argument('--sahi', type=int, default=None, metavar='SIZE',
+                        help='evaluate native-resolution images using overlapping SIZE-pixel tiles')
     parser.add_argument('--conf-thres', type=float, default=0.4, help='object confidence threshold')
     parser.add_argument('--iou-thres', type=float, default=0.45, help='IOU threshold for NMS')
     parser.add_argument('--task', default='val', help='train, val, test, speed or study')
@@ -421,7 +446,8 @@ if __name__ == '__main__':
              save_conf=opt.save_conf,
              trace=not opt.no_trace,
              v5_metric=opt.v5_metric,
-             small_size=opt.small_size
+             small_size=opt.small_size,
+             sahi=opt.sahi
              )
 
     elif opt.task == 'speed':  # speed benchmarks

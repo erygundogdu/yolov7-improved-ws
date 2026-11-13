@@ -9,6 +9,28 @@ import torch
 from . import general
 
 
+def evaluation_class_settings(model, data, single_cls=False, model_class=None):
+    """Validate label spaces; selecting one model class explicitly maps it to dataset ID 0."""
+    base = model.module if hasattr(model, 'module') else model
+    model_nc = len(base.names)
+    dataset_nc = int(data['nc'])
+    if model_class is not None:
+        if dataset_nc != 1:
+            raise ValueError('--model-class requires a single-class dataset (nc: 1)')
+        if not 0 <= model_class < model_nc:
+            raise ValueError(f'--model-class must be between 0 and {model_nc - 1}')
+    elif not single_cls and model_nc != dataset_nc:
+        raise ValueError(f'Checkpoint has {model_nc} classes {base.names}, but dataset has '
+                         f'{dataset_nc} classes {data["names"]}. Use matching weights/data, '
+                         'or --model-class ID to evaluate one model class on an nc: 1 dataset. '
+                         '--single-cls instead merges ALL model classes into one category.')
+    source_names = data['names']
+    names = dict(source_names) if isinstance(source_names, dict) else dict(enumerate(source_names))
+    if single_cls:
+        names = {0: names[0] if dataset_nc == 1 else 'object'}
+    return names, [model_class] if model_class is not None else None
+
+
 def fitness(x):
     # Model fitness as a weighted combination of metrics
     w = [0.0, 0.0, 0.5, 0.5]  # weights for [P, R, mAP@0.5, mAP@0.5:0.95]

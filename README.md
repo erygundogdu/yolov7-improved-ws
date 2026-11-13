@@ -21,6 +21,59 @@ Run the commands below from the repository root. Replace example dataset and
 checkpoint paths with your own. Detector dataset YAML files describe image paths,
 class count, and class names; the images and labels must be supplied separately.
 
+### On-demand native-resolution patch training
+
+Keep the dataset YAML pointed at the original images and YOLO labels. Add
+`--sahi 640` to enable patch training and full-image sliced validation:
+
+```powershell
+python train.py --weights "student.pt" --data "data/BARTIN_GEMI_SPLIT/data.yaml" --hyp "data/hyp.scratch.p5.yaml" --batch-size 16 --sahi 640
+```
+
+Without `--sahi`, training and validation use the existing dataloaders. In patch
+mode, the size overrides both `--img-size` values and must be a positive multiple
+of the model stride. No cropped image dataset is written.
+
+- Each epoch visits each original once. Large annotated sources contribute crops
+  around up to six randomly selected distinct instances, plus an equal number of
+  empty background crops where available. Crop placement varies while keeping the
+  selected instance inside whenever it fits. All visible annotations are retained,
+  including clipped boundary boxes; oversized objects are clipped rather than resized.
+- Empty large sources contribute six background crops. A bounded geometry search
+  finds empty regions; if it cannot find one, that source's background quota is
+  skipped with a warning. Consequently 50% background is a target, not a guarantee.
+- Images with both dimensions at most the crop size contribute one sample:
+  smaller images receive centered padding of value 114 without upscaling, and
+  exact-size images pass unchanged. If only one dimension exceeds the crop size,
+  crop that dimension and pad the shorter one.
+- Originals are decoded once per visit. A 64-patch shuffle buffer mixes sources;
+  batches count patches, and leftovers carry into the next batch. The final batch
+  may be smaller. At most two workers and one prefetched source per worker bound
+  loading memory; `--workers 0` disables worker processes. Images are not cached.
+- Large-source patches use HSV and flip augmentation from the hyperparameter
+  file. Mosaic, MixUp, paste-in, and affine augmentation are bypassed in this mode.
+  Small/exact sources receive padding only. Automatic anchor checking uses native
+  object sizes relative to the patch, rather than resized full-image sizes.
+
+Validation covers the original image with 20%-overlapping tiles, including its
+edges. Only one tile at a time goes to the accelerator. Tile detections map back
+to original coordinates and undergo class-aware global NMS before full-image
+mAP computation. Validation loss fields are zero in this mode; overlapping tile
+losses are not computed. The final merged detection limit is 300 per source image.
+Full-image batch previews and W&B image previews are skipped to bound memory;
+metric plots and scalar logging remain available.
+
+Standalone evaluation uses the same dynamic tiling (unlike the older fixed grid
+in `sahi/test_sahi.py`):
+
+```powershell
+python test.py --weights "runs/train/exp/weights/best.pt" --data "data/BARTIN_GEMI_SPLIT/data.yaml" --task val --sahi 640
+```
+
+Patch training supports a single training process, including DataParallel, but
+currently rejects DDP, `--rect`, `--quad`, `--image-weights`, `--multi-scale`, and
+`--cache-images`. Original images still need to fit in CPU memory while decoding.
+
 ### NWD loss
 
 The box-regression loss in both `ComputeLoss` and `ComputeLossOTA` combines

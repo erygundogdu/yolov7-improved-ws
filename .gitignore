@@ -405,6 +405,12 @@ fabric.properties
 !/utils/wandb_logging/wandb_utils.py
 
 # Maintained additions.
+!/utils/patch_datasets.py
+!/utils/slicing.py
+!/tests/
+/tests/*
+!/tests/test_patch_loading.py
+!/data_analyze.py
 !/detect_two_stage/
 !/sahi/
 !/kd_train.py

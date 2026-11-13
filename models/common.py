@@ -299,8 +299,8 @@ class SpatialAttention(nn.Module):
         avg_map = F.conv2d(x, avg_k ,bias=None, stride = 1, padding= 0)
         a = torch.cat([avg_map, max_map], dim=1)
         attn = self.act(self.conv(a))
-        return (x * attn) + ((1-attn) * x)
-class SpatialAttention(nn.Module): 
+        return x* attn
+class SpatialAttention1(nn.Module): 
     def __init__(self, kernel_size=7):
         super().__init__()
         pad = (kernel_size - 1) // 2

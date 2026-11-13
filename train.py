@@ -26,6 +26,7 @@ from models.experimental import attempt_load
 from models.yolo import Model
 from utils.autoanchor import check_anchors
 from utils.datasets import create_dataloader
+from utils.patch_datasets import create_patch_dataloader
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr, freeze_bn
@@ -55,6 +56,17 @@ def meta_neck_pre_hook(*args, **kwargs):
     return None
 
 def configure_training_options(opt):
+    if not hasattr(opt, 'sahi'):
+        opt.sahi = None
+    if opt.sahi is not None:
+        if opt.sahi <= 0:
+            raise ValueError('--sahi must be a positive crop size')
+        if getattr(opt, 'global_rank', -1) != -1:
+            raise ValueError('--sahi currently supports single-process training (one or multiple GPUs), not DDP')
+        for name in ('rect', 'quad', 'image_weights', 'multi_scale', 'cache_images'):
+            if getattr(opt, name, False):
+                raise ValueError(f'--sahi cannot be combined with --{name.replace("_", "-")}')
+        opt.img_size = [opt.sahi, opt.sahi]
     for name, default in [('kd_flag', False), ('teacher_weights', ''), ('bn_l1', False), ('bn_lambda', 1e-3)]:
         if not hasattr(opt, name):
             setattr(opt, name, default)
@@ -273,6 +285,8 @@ def train(hyp, opt, device, tb_writer=None):
 
     # Image sizes
     gs = max(int(model.stride.max()), 32)  # grid size (max stride)
+    if opt.sahi is not None and opt.sahi % gs:
+        raise ValueError(f'--sahi must be a multiple of model stride {gs}')
     nl = model.model[-1].nl  # number of detection layers (used for scaling hyp['obj'])
     imgsz, imgsz_test = [check_img_size(x, gs) for x in opt.img_size]  # verify imgsz are gs-multiples
     print(model.stride)
@@ -287,20 +301,28 @@ def train(hyp, opt, device, tb_writer=None):
         logger.info('Using SyncBatchNorm()')
 
     # Trainloader
-    dataloader, dataset = create_dataloader(train_path, imgsz, batch_size, gs, opt,
-                                            hyp=hyp, augment=True, cache=opt.cache_images, rect=opt.rect, rank=rank,
-                                            world_size=opt.world_size, workers=opt.workers,
-                                            image_weights=opt.image_weights, quad=opt.quad, prefix=colorstr('train: '))
+    if opt.sahi is not None:
+        dataloader, dataset = create_patch_dataloader(train_path, opt.sahi, batch_size, gs, opt,
+                                                     hyp=hyp, training=True, prefix=colorstr('train: '))
+    else:
+        dataloader, dataset = create_dataloader(train_path, imgsz, batch_size, gs, opt,
+                                                hyp=hyp, augment=True, cache=opt.cache_images, rect=opt.rect, rank=rank,
+                                                world_size=opt.world_size, workers=opt.workers,
+                                                image_weights=opt.image_weights, quad=opt.quad, prefix=colorstr('train: '))
     mlc = np.concatenate(dataset.labels, 0)[:, 0].max()  # max label class
     nb = len(dataloader)  # number of batches
     assert mlc < nc, 'Label class %g exceeds nc=%g in %s. Possible class labels are 0-%g' % (mlc, nc, opt.data, nc - 1)
 
     # Process 0
     if rank in [-1, 0]:
-        testloader = create_dataloader(test_path, imgsz_test, batch_size * 2, gs, opt,  # testloader
-                                       hyp=hyp, cache=opt.cache_images and not opt.notest, rect=True, rank=-1,
-                                       world_size=opt.world_size, workers=opt.workers,
-                                       pad=0.5, prefix=colorstr('val: '))[0]
+        if opt.sahi is not None:
+            testloader = create_patch_dataloader(test_path, opt.sahi, 1, gs, opt,
+                                                 prefix=colorstr('val: '))[0]
+        else:
+            testloader = create_dataloader(test_path, imgsz_test, batch_size * 2, gs, opt,  # testloader
+                                           hyp=hyp, cache=opt.cache_images and not opt.notest, rect=True, rank=-1,
+                                           world_size=opt.world_size, workers=opt.workers,
+                                           pad=0.5, prefix=colorstr('val: '))[0]
 
         if not opt.resume:
             labels = np.concatenate(dataset.labels, 0)
@@ -314,7 +336,8 @@ def train(hyp, opt, device, tb_writer=None):
 
             # Anchors
             if not opt.noautoanchor:
-                check_anchors(dataset, model=model, thr=hyp['anchor_t'], imgsz=imgsz)
+                check_anchors(dataset.anchor_dataset() if opt.sahi is not None else dataset,
+                              model=model, thr=hyp['anchor_t'], imgsz=imgsz)
             model.half().float()  # pre-reduce anchor precision
 
     # DDP mode
@@ -493,7 +516,8 @@ def train(hyp, opt, device, tb_writer=None):
                                                  wandb_logger=wandb_logger,
                                                  compute_loss=compute_loss,
                                                  is_coco=is_coco,
-                                                 v5_metric=opt.v5_metric)
+                                                 v5_metric=opt.v5_metric,
+                                                 sahi=opt.sahi)
 
             # Write
             with open(results_file, 'a') as f:
@@ -575,7 +599,8 @@ def train(hyp, opt, device, tb_writer=None):
                                           save_json=True,
                                           plots=False,
                                           is_coco=is_coco,
-                                          v5_metric=opt.v5_metric)
+                                          v5_metric=opt.v5_metric,
+                                          sahi=opt.sahi)
 
         # Strip optimizers
         final = best if best.exists() else last  # final model
@@ -604,6 +629,8 @@ if __name__ == '__main__':
     parser.add_argument('--epochs', type=int, default=300)
     parser.add_argument('--batch-size', type=int, default=16, help='total batch size for all GPUs')
     parser.add_argument('--img-size', nargs='+', type=int, default=[640, 640], help='[train, test] image sizes')
+    parser.add_argument('--sahi', type=int, default=None, metavar='SIZE',
+                        help='native-resolution on-demand patch training and sliced validation (e.g. --sahi 640)')
     parser.add_argument('--rect', action='store_true', help='rectangular training')
     parser.add_argument('--resume', nargs='?', const=True, default=False, help='resume most recent training')
     parser.add_argument('--nosave', action='store_true', help='only save final checkpoint')
@@ -645,6 +672,8 @@ if __name__ == '__main__':
     opt = parser.parse_args()
     training_overrides = {name: getattr(opt, name) for name in ('teacher_weights', 'bn_l1', 'bn_lambda')
                           if hasattr(opt, name)}
+    if opt.sahi is not None:
+        training_overrides['sahi'] = opt.sahi
     if opt.kd_flag:
         training_overrides['kd_flag'] = True
 

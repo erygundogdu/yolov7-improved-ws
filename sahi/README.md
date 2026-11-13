@@ -43,3 +43,11 @@ slice options do not configure this fixed evaluation grid.
 Shared YOLO imports still come from the repository's `models/` and `utils/`.
 The former root-level `detect_sahi.py`, `test_sahi.py`, and `detectv1.py` commands
 are replaced by the two scripts here.
+
+When evaluating a multiclass checkpoint on a single-class dataset, explicitly
+select the corresponding checkpoint class. For example, a checkpoint with
+`{0: airplane, 1: ship, 2: vehicle}` requires `--model-class 1` on an `nc: 1`
+ship dataset. This filters ship predictions and maps their class ID to dataset
+ID 0. Both `sahi/test_sahi.py` and root `test.py` support this option. Class-count
+mismatches fail early unless an explicit mapping or `--single-cls` is requested;
+`--single-cls` merges all categories and does not select ships alone.
