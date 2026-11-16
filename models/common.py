@@ -300,6 +300,30 @@ class SpatialAttention(nn.Module):
         a = torch.cat([avg_map, max_map], dim=1)
         attn = self.act(self.conv(a))
         return x* attn
+class SAM(nn.Module): 
+    def __init__(self, kernel_size=7):
+        super().__init__()
+        pad = (kernel_size - 1) // 2
+        self.conv = nn.Conv2d(2, 1, kernel_size, padding=pad, bias=False)
+        self.act = nn.Sigmoid()
+        self.register_buffer('avg_w', None)
+        self.max_like = None
+    def build(self, C, device, dtype):
+        if self.avg_w is None or self.avg_w.shape[1] != C:
+            w = torch.full((1,C,1,1), 1.0 / C, device = device, dtype = dtype)
+            self.register_buffer('avg_w', w)
+        if (self.max_like is None) or (self.max_like.shape[1] != C):
+            self.max_like = nn.Parameter(torch.zeros(1,C,1,1, device=device, dtype=dtype))
+      
+    def forward(self, x):
+        B,C,H,W = x.shape
+        self.build(C, x.device, x.dtype)
+        avg_out = F.conv2d(x, self.avg_w, bias  =None, stride = 1, padding= 0)
+        max_like_out = F.conv2d(x, self.max_like, bias  =None, stride = 1, padding= 0)
+        a = torch.cat([avg_out, max_like_out], dim=1)
+        attn = self.act(self.conv(a))
+
+        return x * attn
 class SpatialAttention1(nn.Module): 
     def __init__(self, kernel_size=7):
         super().__init__()

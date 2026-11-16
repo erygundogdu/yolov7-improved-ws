@@ -3,8 +3,9 @@ from pathlib import Path
 import sys
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+if str(_REPO_ROOT) in sys.path:
+    sys.path.remove(str(_REPO_ROOT))
+sys.path.insert(0, str(_REPO_ROOT))
 
 import cv2
 import torch
@@ -16,10 +17,6 @@ from numpy import random
 from torchvision import transforms
 import torch.nn.functional as F
 import numpy as np
-
-from pytorch_grad_cam import GradCAM
-from pytorch_grad_cam.utils.image import show_cam_on_image
-from pytorch_grad_cam.utils.model_targets import BinaryClassifierOutputTarget
 
 from models.experimental import attempt_load
 from utils.datasets import LoadStreams, LoadImages
@@ -212,6 +209,10 @@ def expand_box_xyxy(x1, y1, x2, y2, img_w, img_h, alpha=2.0):
 
 
 def save_classifier_gradcam(crop_bgr, modelc, device, save_path, target_layer_name="layer3"):
+    from pytorch_grad_cam import GradCAM
+    from pytorch_grad_cam.utils.image import show_cam_on_image
+    from pytorch_grad_cam.utils.model_targets import BinaryClassifierOutputTarget
+
     if crop_bgr.size == 0:
         return None
 
@@ -316,6 +317,8 @@ def draw_yes_no(im0, xyxy, yn_label, yn_conf):
 
 
 def detect():
+    from detect_two_stage.dino_knn import DinoEncoder, ReferenceBank
+
     source = opt.source
     save_img = not opt.nosave
 
@@ -327,7 +330,13 @@ def detect():
     save_dir.mkdir(parents=True, exist_ok=True)
 
     cam_dir = save_dir / "classifier_gradcam"
-    cam_dir.mkdir(parents=True, exist_ok=True)
+    if opt.verifier == 'classifier':
+        cam_dir.mkdir(parents=True, exist_ok=True)
+
+    if opt.verifier == 'dino' and not opt.classes:
+        raise ValueError('Specify detector class IDs using --classes for DINO verification')
+    if opt.dino_method == 'knn' and opt.knn_k < 1:
+        raise ValueError('--knn-k must be positive')
 
     set_logging()
     device = select_device(opt.device)
@@ -342,9 +351,18 @@ def detect():
 
     model.eval()
 
-    modelc = P4ResNetClassifier(num_classes=1)
-    modelc.load_state_dict(torch.load(opt.cls_weights, map_location=device))
-    modelc = modelc.to(device).eval()
+    modelc, encoder, bank = None, None, None
+    if opt.verifier == 'classifier':
+        modelc = P4ResNetClassifier(num_classes=1)
+        modelc.load_state_dict(torch.load(opt.cls_weights, map_location=device))
+        modelc = modelc.to(device).eval()
+    else:
+        encoder = DinoEncoder(opt.dino_repository, opt.dino_weights, device,
+                              opt.dino_size, opt.dino_batch_size)
+        encoder.metadata['detector_classes'] = sorted(set(opt.classes))
+        bank = ReferenceBank.load(opt.reference_bank, encoder.metadata)
+        if opt.dino_method == 'knn' and opt.knn_k > len(bank.features):
+            raise ValueError('--knn-k exceeds reference sample count')
 
     names = model.module.names if hasattr(model, "module") else model.names
     colors = [[random.randint(0, 255) for _ in range(3)] for _ in names]
@@ -402,6 +420,13 @@ def detect():
             if len(det):
                 det[:, :4] = scale_coords(img.shape[2:], det[:, :4], im0.shape).round()
 
+            dino_results = []
+            if encoder is not None and len(det):
+                boxes = det[:, :4].flip(0).detach().cpu().numpy()
+                dino_results = bank.predict(encoder.encode(im0, boxes), opt.knn_k, method=opt.dino_method)
+
+            if len(det):
+
                 for c in det[:, -1].unique():
                     n = (det[:, -1] == c).sum()
                     s += f"{n} {names[int(c)]}{'s' * (n > 1)}, "
@@ -414,15 +439,13 @@ def detect():
 
                     cam_save_path = cam_dir / f"{p.stem}_frame{frame}_box{len(box_results)}_{opt.cam_layer}.jpg"
 
-                    yn_label, yn_conf = classify_crop(
-                        im0,
-                        xyxy,
-                        modelc,
-                        device,
-                        alpha=opt.alpha,
-                        save_cam_path=cam_save_path,
-                        cam_layer=opt.cam_layer
-                    )
+                    if encoder is not None:
+                        yn_label, yn_conf = dino_results[len(box_results)]
+                    else:
+                        yn_label, yn_conf = classify_crop(
+                            im0, xyxy, modelc, device, alpha=opt.alpha,
+                            save_cam_path=cam_save_path, cam_layer=opt.cam_layer
+                        )
 
                     box_results.append({
                         "xyxy": xyxy,
@@ -483,11 +506,23 @@ def detect():
                     vid_writer.write(im0)
 
     print(f"Results saved to {save_dir}")
-    print(f"Classifier Grad-CAMs saved to {cam_dir}")
+    if isinstance(vid_writer, cv2.VideoWriter):
+        vid_writer.release()
+    if opt.verifier == 'classifier':
+        print(f"Classifier Grad-CAMs saved to {cam_dir}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+
+    parser.add_argument('--verifier', choices=['classifier', 'dino'], default='classifier', help='second-stage assignment method')
+    parser.add_argument('--reference-bank', default=str(Path(__file__).resolve().parent / 'dino_references.npz'), help='saved T/NONT embedding file')
+    parser.add_argument('--dino-repository', default=str(Path.home() / '.cache/torch/hub/facebookresearch_dinov2_main'), help='local official DINOv2 repository')
+    parser.add_argument('--dino-weights', default=str(Path.home() / '.cache/torch/hub/checkpoints/dinov2_vitb14_pretrain.pth'), help='local DINOv2 ViT-B/14 weights')
+    parser.add_argument('--dino-size', type=int, default=112, help='DINO crop resolution, divisible by 14')
+    parser.add_argument('--dino-batch-size', type=int, default=16)
+    parser.add_argument('--knn-k', type=int, default=1, help='number of cosine nearest neighbors')
+    parser.add_argument('--dino-method', choices=['knn', 'centroid'], default='knn', help='DINO assignment rule; centroid uses normalized class means and ignores --knn-k')
 
     parser.add_argument("--det-weights", type=str, required=True, help="detector weights .pt")
     parser.add_argument("--cls-weights", type=str, default=str(Path(__file__).resolve().parent / "yeni.pt"), help="classifier weights .pt (default: detect_two_stage/yeni.pt)")

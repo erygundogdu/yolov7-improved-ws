@@ -410,6 +410,8 @@ fabric.properties
 !/tests/
 /tests/*
 !/tests/test_patch_loading.py
+!/tests/test_dino_knn.py
+!/tests/test_two_stage_workflow.py
 !/data_analyze.py
 !/detect_two_stage/
 !/sahi/
@@ -422,6 +424,7 @@ fabric.properties
 /detect_two_stage/crops/
 /detect_two_stage/generated_dataset/
 /detect_two_stage/runs/
+/detect_two_stage/*.npz
 /sahi/runs/
 !/data/
 /data/*
