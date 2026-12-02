@@ -419,6 +419,46 @@ class APLoss(torch.autograd.Function):
         return g1*out_grad1, None, None
 
 
+class ObjectnessMarginLoss:
+    """Hinge on objectness probabilities at each matched GT center."""
+    def __init__(self, model, margin=0.1):
+        det = model.module.model[-1] if is_parallel(model) else model.model[-1]
+        self.anchors = det.anchors
+        self.anchor_threshold = model.hyp['anchor_t']
+        self.margin = margin
+
+    def __call__(self, predictions, targets):
+        # predictions contain interleaved original/removed views; targets are [pair, x, y, w, h].
+        losses, ratios = [], []
+        for level, pred in enumerate(predictions):
+            height, width = pred.shape[2:4]
+            wh = targets[:, 3:5] * targets.new_tensor([width, height])
+            ratio = wh[:, None, :] / self.anchors[level].to(wh.device)[None].clamp(min=1e-9)
+            ratios.append(torch.maximum(ratio, 1.0 / ratio.clamp(min=1e-9)).amax(dim=2))
+        all_ratios = torch.cat(ratios, dim=1)
+        matches = all_ratios < self.anchor_threshold
+        unmatched = ~matches.any(dim=1)
+        if unmatched.any():
+            matches[unmatched, all_ratios[unmatched].argmin(dim=1)] = True
+        offset = 0
+        for level, pred in enumerate(predictions):
+            height, width = pred.shape[2:4]
+            xy = targets[:, 1:3] * targets.new_tensor([width, height])
+            matched = matches[:, offset:offset + pred.shape[1]]
+            offset += pred.shape[1]
+            pair, anchor = matched.nonzero(as_tuple=True)
+            if pair.numel():
+                x = xy[pair, 0].long().clamp(0, width - 1)
+                y = xy[pair, 1].long().clamp(0, height - 1)
+                base = targets[pair, 0].long() * 2
+                positive = pred[base, anchor, y, x, 4].float().sigmoid()
+                removed = pred[base + 1, anchor, y, x, 4].float().sigmoid()
+                losses.append(torch.relu(self.margin - (positive - removed)))
+        if not losses:
+            return predictions[0].sum() * 0.0
+        return torch.cat(losses).mean()
+
+
 class ComputeLoss:
     # Compute losses
     def __init__(self, model, autobalance=False):
