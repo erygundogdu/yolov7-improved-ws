@@ -18,6 +18,7 @@ from utils.slicing import pad_tile, slice_windows
 LOGGER = logging.getLogger(__name__)
 SIZE = 640
 BARTIN_EDGE_MARGIN = 0.15
+BARTIN_BATCH_MIN_SIZE = 32
 
 
 def augment_ship_geometry(image, labels, hyp, protect_bartin=False):
@@ -315,8 +316,8 @@ class ShipCrops(Dataset):
 class ShipBatchSampler:
     """Every batch contains one Bartin group, two extra backgrounds and other crops."""
     def __init__(self, dataset, batch_size):
-        if batch_size < 7:
-            raise ValueError('--ship-crops requires batch size at least 7')
+        if batch_size < BARTIN_BATCH_MIN_SIZE:
+            raise ValueError(f'Balanced Bartin batches require batch size at least {BARTIN_BATCH_MIN_SIZE}')
         if not dataset.other_indices or not dataset.bartin_groups or not dataset.bartin_background_indices:
             raise ValueError('Ship crop training requires non-Bartin crops and valid Bartin groups')
         self.dataset, self.batch_size = dataset, batch_size
@@ -363,7 +364,7 @@ def create_ship_dataset(batch_size, stride, hyp, split='train'):
 
 def create_ship_dataloader(batch_size, stride, opt, hyp, split='train'):
     dataset = create_ship_dataset(batch_size, stride, hyp, split)
-    if split == 'train':
+    if split == 'train' and batch_size >= BARTIN_BATCH_MIN_SIZE:
         batch_sampler = ShipBatchSampler(dataset, batch_size)
         LOGGER.info('  Training schedule: %d batches/epoch, batch size=%d; each batch has '
                     '4 paired Bartin crops, 2 extra Bartin backgrounds and %d DIOR/ShipRS crops; '
@@ -371,6 +372,6 @@ def create_ship_dataloader(batch_size, stride, opt, hyp, split='train'):
         loader = DataLoader(dataset, batch_sampler=batch_sampler, num_workers=opt.workers,
                             pin_memory=True, collate_fn=LoadImagesAndLabels.collate_fn)
     else:
-        loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=opt.workers,
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=split == 'train', num_workers=opt.workers,
                             pin_memory=True, collate_fn=LoadImagesAndLabels.collate_fn)
     return loader, dataset
