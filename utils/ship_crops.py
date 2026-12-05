@@ -12,7 +12,8 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from utils.datasets import LoadImagesAndLabels, augment_hsv
-from utils.patch_datasets import crop_labels, pixel_labels
+from utils.patch_datasets import PatchSources, crop_labels, pixel_labels
+from utils.shiprs import clipped_box, read_annotations
 from utils.slicing import pad_tile, slice_windows
 
 LOGGER = logging.getLogger(__name__)
@@ -105,6 +106,50 @@ class ShipRSSource:
         self.shapes = np.asarray(self.shapes, dtype=np.float64)
 
 
+class ShipRSDetectionSource:
+    """Read one official split, retaining the configured COCO categories."""
+    def __init__(self, annotation_path, names, single_cls=False):
+        annotation_path = Path(annotation_path)
+        data = read_annotations(annotation_path)
+        image_dir = annotation_path.parent.parent / 'VOC_Format' / 'JPEGImages'
+        class_ids = {name: index for index, name in enumerate(names)}
+        category_ids = {category['id']: class_ids[category['name']]
+                        for category in data['categories'] if category['name'] in class_ids}
+        if len(category_ids) != len(names):
+            raise ValueError(f'Configured class names do not match the categories in {annotation_path}')
+        by_image = defaultdict(list)
+        for annotation in data['annotations']:
+            by_image[annotation['image_id']].append(annotation)
+
+        self.img_files, self.shapes, self.labels, self.all_boxes = [], [], [], []
+        for image in data['images']:
+            path = image_dir / image['file_name']
+            if not path.is_file():
+                raise FileNotFoundError(f'ShipRSImageNet image missing: {path}')
+            w, h = image['width'], image['height']
+            if min(w, h) <= 0:
+                raise ValueError(f'Invalid image dimensions: {path}')
+            labels, boxes = [], []
+            for annotation in by_image[image['id']]:
+                x1, y1, x2, y2 = clipped_box(annotation, image)
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                boxes.append((x1, y1, x2, y2))
+                class_id = category_ids.get(annotation['category_id'])
+                if class_id is None or annotation.get('ignore') or annotation.get('iscrowd'):
+                    continue
+                labels.append([0 if single_cls else class_id, (x1+x2)/(2*w), (y1+y2)/(2*h),
+                               (x2-x1)/w, (y2-y1)/h])
+            self.img_files.append(str(path))
+            self.shapes.append((w, h))
+            self.labels.append(np.asarray(labels, dtype=np.float32).reshape(-1, 5))
+            self.all_boxes.append(np.asarray(boxes, dtype=np.float32).reshape(-1, 4))
+        self.shapes = np.asarray(self.shapes, dtype=np.float64)
+
+    def __len__(self):
+        return len(self.img_files)
+
+
 class ShipCrops(Dataset):
     def __init__(self, sources, hyp, training=True, split='train'):
         self.sources, self.hyp, self.training = sources, hyp or {}, training
@@ -118,8 +163,11 @@ class ShipCrops(Dataset):
             first_crop = len(self.samples)
             for i, (labels, (w, h)) in enumerate(zip(source.labels, source.shapes)):
                 boxes = pixel_labels(labels, w, h)
-                ships = boxes[boxes[:, 0] == ship_class]
+                ships = boxes if ship_class is None else boxes[boxes[:, 0] == ship_class]
                 counts[name + '_source_ships'] += len(ships)
+                if ship_class is None:
+                    self.add_shiprs_windows(source, i, boxes, w, h, counts)
+                    continue
                 if training and name == 'bartin':
                     self.add_bartin_group(source, i, boxes, ships, w, h, counts)
                     continue
@@ -148,7 +196,7 @@ class ShipCrops(Dataset):
                             counts['bartin_background_unavailable'] += 1
             if training and name == 'bartin':
                 self.add_empty_bartin_backgrounds(source, counts)
-            if training and name == 'shiprs':
+            if training and name == 'shiprs' and ship_class is not None:
                 self.add_shiprs_backgrounds(source, counts)
             crop_samples = self.samples[first_crop:]
             crop_labels = self.labels[first_crop:]
@@ -166,12 +214,14 @@ class ShipCrops(Dataset):
         self.counts = counts
         LOGGER.info('\nShip crop analysis (%s; native %dx%d windows):', split, SIZE, SIZE)
         for name, images, used, ships, positive, backgrounds, crop_instances in source_summary:
-            LOGGER.info('  %-7s images=%d, images used=%d, source ship instances=%d, '
-                        'positive crops=%d, background crops=%d, ship labels in crops=%d',
+            LOGGER.info('  %-7s images=%d, images used=%d, source instances=%d, '
+                        'positive crops=%d, background crops=%d, labels in crops=%d',
                         name, images, used, ships, positive, backgrounds, crop_instances)
-        LOGGER.info('  Total: crops=%d, background crops=%d, ship labels in crops=%d '
+        LOGGER.info('  Total: crops=%d, background crops=%d, labels in crops=%d '
                     '(overlapping crops can repeat instances)', self.n,
                     sum(row[5] for row in source_summary), sum(row[6] for row in source_summary))
+        if not any(name == 'bartin' for name, _, _ in sources):
+            return
         if training:
             LOGGER.info('  Bartin: complete four-crop groups=%d, labeled images skipped=%d',
                         counts['bartin_groups'], counts['bartin_groups_unavailable'])
@@ -185,6 +235,24 @@ class ShipCrops(Dataset):
                         counts['shiprs_dock_background_candidates'], counts['shiprs_other_background_candidates'])
         else:
             LOGGER.info('  Bartin: background crops unavailable=%d', counts['bartin_background_unavailable'])
+
+    def add_shiprs_windows(self, source, index, boxes, w, h, counts):
+        positions = dict.fromkeys(
+            (int(np.clip((x1 + x2 - SIZE) / 2, 0, max(0, w - SIZE))),
+             int(np.clip((y1 + y2 - SIZE) / 2, 0, max(0, h - SIZE))))
+            for _, x1, y1, x2, y2 in boxes)
+        for x, y in positions:
+            self.add('shiprs', index, x, y, boxes, w, h, None)
+        counts['shiprs_positive_crops'] += len(positions)
+
+        all_boxes = source.all_boxes[index]
+        for x, y, x2, y2 in slice_windows(int(h), int(w), SIZE, 0.5):
+            intersects = ((all_boxes[:, 0] < x2) & (all_boxes[:, 2] > x) &
+                          (all_boxes[:, 1] < y2) & (all_boxes[:, 3] > y))
+            if not intersects.any():
+                self.add('shiprs', index, x, y, boxes, w, h, None)
+                counts['shiprs_background_crops'] += 1
+                break
 
     def add_shiprs_backgrounds(self, source, counts):
         """Select equal counts of dock and non-dock windows without any annotated ships."""
@@ -281,8 +349,11 @@ class ShipCrops(Dataset):
         source = next(s for n, s, _ in self.sources if n == name)
         cw, ch = min(SIZE, int(w)-x), min(SIZE, int(h)-y)
         padding = ((SIZE-cw)//2, (SIZE-ch)//2)
-        targets = crop_labels(boxes[boxes[:, 0] == ship_class], x, y, cw, ch, SIZE, padding)
-        targets[:, 0] = 0
+        if ship_class is not None:
+            boxes = boxes[boxes[:, 0] == ship_class]
+        targets = crop_labels(boxes, x, y, cw, ch, SIZE, padding)
+        if ship_class is not None:
+            targets[:, 0] = 0
         self.samples.append((source.img_files[index], x, y))
         self.img_files.append(source.img_files[index])
         self.labels.append(targets)
@@ -374,4 +445,19 @@ def create_ship_dataloader(batch_size, stride, opt, hyp, split='train'):
     else:
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=split == 'train', num_workers=opt.workers,
                             pin_memory=True, collate_fn=LoadImagesAndLabels.collate_fn)
+    return loader, dataset
+
+
+def create_shiprs_dataloader(annotation_path, names, batch_size, opt, hyp, training):
+    source = ShipRSDetectionSource(annotation_path, names, single_cls=opt.single_cls)
+    if training:
+        dataset = ShipCrops([('shiprs', source, None)], hyp)
+    else:
+        # Evaluate each original once. The evaluator merges native tile predictions.
+        dataset = PatchSources(source, SIZE, training=False)
+    workers = min(opt.workers, 2)
+    kwargs = dict(num_workers=workers, collate_fn=LoadImagesAndLabels.collate_fn)
+    if workers:
+        kwargs.update(persistent_workers=True, prefetch_factor=1)
+    loader = DataLoader(dataset, batch_size=batch_size if training else 1, shuffle=training, **kwargs)
     return loader, dataset

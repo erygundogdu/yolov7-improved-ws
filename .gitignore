@@ -320,7 +320,7 @@ fabric.properties
 !/cfg/training/yolov7-d6.yaml
 !/cfg/training/yolov7-e6.yaml
 !/cfg/training/yolov7-e6e.yaml
-!/cfg/training/yolov7-tiny.yaml
+/cfg/training/yolov7-tiny.yaml
 !/cfg/training/yolov7-w6.yaml
 !/cfg/training/yolov7.yaml
 !/cfg/training/yolov7x.yaml
@@ -406,6 +406,7 @@ fabric.properties
 
 # Maintained additions.
 !/utils/patch_datasets.py
+!/utils/shiprs.py
 !/utils/slicing.py
 !/tests/
 /tests/*

@@ -6,6 +6,7 @@ Areas use original image dimensions: small < 32**2 pixels, medium
 """
 
 import argparse
+import csv
 from collections import Counter
 from pathlib import Path
 
@@ -17,6 +18,8 @@ import numpy as np
 from PIL import Image
 import yaml
 from tqdm import tqdm
+
+from utils.shiprs import clipped_box, read_annotations
 
 
 IMAGE_SUFFIXES = {'.bmp', '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.mpo'}
@@ -144,11 +147,12 @@ def save_figure(counts, labels, title, denominator, path, image_summary=None):
     nonzero = counts > 0
     if total:
         wedges, _, _ = pie.pie(counts[nonzero], colors=colors[nonzero],
-                               autopct='%1.1f%%', startangle=90, pctdistance=.8)
+                               autopct=lambda pct: f'{pct:.1f}%' if pct >= 3 else '',
+                               startangle=90, pctdistance=.8)
         legend = [f'{labels[i]}: {counts[i]:,} ({counts[i] / total:.1%})'
                   for i in np.flatnonzero(nonzero)]
         pie.legend(wedges, legend, loc='upper center', bbox_to_anchor=(.5, -.03),
-                   fontsize=8, ncol=2 if len(legend) > 8 else 1)
+                   fontsize=8, ncol=min(3, (len(legend) + 7) // 8))
     else:
         pie.text(.5, .5, 'No instances', ha='center', va='center', transform=pie.transAxes)
     pie.set_title(f'Ratios — {denominator}')
@@ -166,7 +170,7 @@ def save_figure(counts, labels, title, denominator, path, image_summary=None):
     if image_summary is not None:
         background = image_summary['empty_label_images'] + image_summary['missing_label_images']
         image_counts = [image_summary['images'] - background, background]
-        image_labels = ['Foreground (nonempty labels)', 'Background (empty/missing labels)']
+        image_labels = ['Foreground (with objects)', 'Background (without objects)']
         image_colors = ['#1f77b4', '#7f7f7f']
         image_pie, image_bars = axes[1]
         image_pie.pie(image_counts, labels=image_labels, colors=image_colors,
@@ -180,12 +184,66 @@ def save_figure(counts, labels, title, denominator, path, image_summary=None):
             image_bars.annotate(f'{count:,}',
                                 (rectangle.get_x() + rectangle.get_width() / 2, count),
                                 xytext=(0, 4), textcoords='offset points', ha='center')
-        fig.text(.5, .005, 'Object classes count boxes; background counts images. '
-                 'Missing labels are treated as background; invalid nonempty labels are not.',
+        fig.text(.5, .005, 'Object classes count boxes. Background counts images.',
                  ha='center', fontsize=10)
     fig.tight_layout(rect=(0, 0, 1, .95))
     fig.savefig(path, dpi=180, bbox_inches='tight')
     plt.close(fig)
+
+
+def collect_shiprs_statistics(config, splits, names, base, output):
+    class_ids = {name: index for index, name in enumerate(names)}
+    counts = np.zeros((len(SIZE_NAMES), len(names)), dtype=int)
+    split_counts, seen = {}, set()
+    summary = Counter(dict.fromkeys(('images', 'labeled_images', 'empty_label_images',
+                                     'missing_label_images', 'ignored_annotations', 'invalid_boxes'), 0))
+    for split in splits:
+        path = resolve_path(config[split], base)
+        data = read_annotations(path)
+        image_dir = path.parent.parent / 'VOC_Format' / 'JPEGImages'
+        categories = {cat['id']: class_ids[cat['name']] for cat in data['categories']
+                      if cat['name'] in class_ids}
+        if len(categories) != len(names):
+            raise ValueError(f'Configured class names do not match the categories in {path}')
+        images = {image['id']: image for image in data['images']}
+        paths = {image_id: image_dir / image['file_name'] for image_id, image in images.items()}
+        missing = sum(not image.is_file() for image in paths.values())
+        if missing:
+            print(f'{split}: {missing:,} image files missing. Statistics use COCO metadata.')
+        unique = {image_id for image_id, image in paths.items() if image not in seen}
+        seen.update(paths.values())
+        foreground = set()
+        split_counts[split] = np.zeros(len(names), dtype=int)
+        for ann in data['annotations']:
+            image_id = ann['image_id']
+            class_id = categories.get(ann['category_id'])
+            if class_id is None or ann.get('ignore') or ann.get('iscrowd'):
+                summary['ignored_annotations'] += image_id in unique
+                continue
+            x1, y1, x2, y2 = clipped_box(ann, images[image_id])
+            if x2 <= x1 or y2 <= y1:
+                summary['invalid_boxes'] += image_id in unique
+                continue
+            foreground.add(image_id)
+            split_counts[split][class_id] += 1
+            if image_id in unique:
+                area = (x2-x1) * (y2-y1)
+                size_id = 0 if area < 32 ** 2 else 1 if area < 96 ** 2 else 2
+                counts[size_id, class_id] += 1
+        summary['images'] += len(unique)
+        summary['labeled_images'] += len(foreground & unique)
+        summary['empty_label_images'] += len(unique - foreground)
+        print(f'{split}: {len(images):,} images, {split_counts[split].sum():,} objects, '
+              f'{np.count_nonzero(split_counts[split])}/{len(names)} classes present, '
+              f'{len(images) - len(unique):,} images shared with earlier splits')
+    summary['instances'] = int(counts.sum())
+    with (output / 'class_counts.csv').open('w', encoding='utf-8', newline='') as file:
+        writer = csv.writer(file)
+        writer.writerow(['class', *splits, 'total', *[name.lower() for name in SIZE_NAMES]])
+        for i, name in enumerate(names):
+            writer.writerow([name, *[split_counts[split][i] for split in splits],
+                             counts[:, i].sum(), *counts[:, i]])
+    return counts, summary
 
 
 def main():
@@ -199,19 +257,24 @@ def main():
         config = yaml.safe_load(file)
     names = class_names(config)
     base = resolve_path(config['path'], yaml_path.parent) if config.get('path') else yaml_path.parent
-    images = set()
-    for split in args.splits:
+    splits = list(dict.fromkeys(args.splits))
+    output = base / 'data_analyse' if config.get('format') == 'shiprs_coco' else yaml_path.parent / 'data_analyse'
+    for split in splits:
         if not config.get(split):
             raise ValueError(f'Dataset YAML does not define the requested {split} split.')
-        sources = config[split] if isinstance(config[split], list) else [config[split]]
-        for source in sources:
-            images.update(find_images(source, base))
-    if not images:
-        raise ValueError('No images found in the selected splits.')
-    counts, summary = collect_statistics(sorted(images), names)
-    output = yaml_path.parent / 'data_analyse'
     output.mkdir(parents=True, exist_ok=True)
-    context = f"Splits: {', '.join(args.splits)} | {len(images):,} unique images"
+    if config.get('format') == 'shiprs_coco':
+        counts, summary = collect_shiprs_statistics(config, splits, names, base, output)
+    else:
+        images = set()
+        for split in splits:
+            sources = config[split] if isinstance(config[split], list) else [config[split]]
+            for source in sources:
+                images.update(find_images(source, base))
+        if not images:
+            raise ValueError('No images found in the selected splits.')
+        counts, summary = collect_statistics(sorted(images), names)
+    context = f"Splits: {', '.join(splits)} | {summary['images']:,} unique images"
     save_figure(counts.sum(axis=0), names, f'Overall class distribution\n{context}',
                 'all instances', output / 'class_distribution.png', image_summary=summary)
     for size_id, size_name in enumerate(SIZE_NAMES):

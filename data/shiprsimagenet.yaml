@@ -1,0 +1,57 @@
+format: shiprs_coco
+path: ShipRSImageNet_V1.1/dataset/ShipRSImageNet
+train: COCO_Format/ShipImageNet_train_bnbox_level_3.json
+val: COCO_Format/ShipImageNet_val_bnbox_level_3.json
+test: COCO_Format/ShipImageNet_test_bnbox_level_3.json
+nc: 50
+names:
+- Ship
+- Warship
+- Submarine
+- Aircraft carrier
+- Enterprise
+- Nimitz
+- Midway
+- Ticonderoga
+- Destroyer
+- Atago DD
+- Arleigh Burke DD
+- Hatsuyuki DD
+- Hyuga DD
+- Asagiri DD
+- Frigate
+- Perry FF
+- Patrol
+- Landing
+- YuTing LL
+- YuDeng LL
+- YuDao LL
+- YuZhao LL
+- Austin LL
+- Osumi LL
+- Wasp LL
+- LSD_41 LL
+- LHA LL
+- Commander
+- Auxiliary Ships
+- Medical ship
+- Test ship
+- Training ship
+- AOE
+- Masyuu AS
+- Sanantonio AS
+- EPF
+- Merchant
+- Container Ship
+- RoRo
+- Cargo
+- Barge
+- Tugboat
+- Ferry
+- Yacht
+- Sailboat
+- Fishing Vessel
+- Oil Tanker
+- Hovercraft
+- Motorboat
+- DOCK

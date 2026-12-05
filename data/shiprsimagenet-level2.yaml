@@ -1,0 +1,32 @@
+format: shiprs_coco
+path: ShipRSImageNet_V1.1/dataset/ShipRSImageNet
+train: COCO_Format/ShipImageNet_train_bnbox_level_2.json
+val: COCO_Format/ShipImageNet_val_bnbox_level_2.json
+test: COCO_Format/ShipImageNet_test_bnbox_level_2.json
+nc: 25
+names:
+  - Ship
+  - Warship
+  - Submarine
+  - Aircraft carrier
+  - Cruiser
+  - Destroyer
+  - Frigate
+  - Patrol
+  - Landing
+  - Commander
+  - Auxiliary Ships
+  - Merchant
+  - Container Ship
+  - RoRo
+  - Cargo
+  - Barge
+  - Tugboat
+  - Ferry
+  - Yacht
+  - Sailboat
+  - Fishing Vessel
+  - Oil Tanker
+  - Hovercraft
+  - Motorboat
+  - DOCK

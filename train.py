@@ -27,6 +27,7 @@ from models.yolo import Model
 from utils.autoanchor import check_anchors
 from utils.datasets import create_dataloader
 from utils.patch_datasets import create_patch_dataloader
+from utils.ship_crops import SIZE as SHIP_CROP_SIZE, create_shiprs_dataloader
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr, freeze_bn
@@ -58,15 +59,22 @@ def meta_neck_pre_hook(*args, **kwargs):
 def configure_training_options(opt):
     if not hasattr(opt, 'sahi'):
         opt.sahi = None
-    if opt.sahi is not None:
-        if opt.sahi <= 0:
+    shiprs_crops = getattr(opt, 'shiprs_crops', False)
+    if shiprs_crops and opt.sahi is not None:
+        raise ValueError('ShipRSImageNet crop mode already uses native 640px tiles; omit --sahi')
+    crop_size = SHIP_CROP_SIZE if shiprs_crops else opt.sahi
+    if crop_size is not None:
+        mode = 'ShipRSImageNet crop mode' if shiprs_crops else '--sahi'
+        if crop_size <= 0:
             raise ValueError('--sahi must be a positive crop size')
         if getattr(opt, 'global_rank', -1) != -1:
-            raise ValueError('--sahi currently supports single-process training (one or multiple GPUs), not DDP')
+            raise ValueError(f'{mode} requires single-process training')
         for name in ('rect', 'quad', 'image_weights', 'multi_scale', 'cache_images'):
             if getattr(opt, name, False):
-                raise ValueError(f'--sahi cannot be combined with --{name.replace("_", "-")}')
-        opt.img_size = [opt.sahi, opt.sahi]
+                raise ValueError(f'{mode} cannot be combined with --{name.replace("_", "-")}')
+        if shiprs_crops and getattr(opt, 'upload_dataset', False):
+            raise ValueError('ShipRSImageNet COCO annotations are incompatible with --upload_dataset')
+        opt.img_size = [crop_size, crop_size]
     for name, default in [('kd_flag', False), ('teacher_weights', ''), ('bn_l1', False), ('bn_lambda', 1e-3)]:
         if not hasattr(opt, name):
             setattr(opt, name, default)
@@ -82,7 +90,19 @@ def configure_training_options(opt):
 
 
 def train(hyp, opt, device, tb_writer=None):
+    data_file = Path(opt.data).resolve()
+    with data_file.open(encoding='utf-8-sig') as f:
+        data_dict = yaml.safe_load(f)
+    opt.shiprs_crops = data_dict.get('format') == 'shiprs_coco'
     configure_training_options(opt)
+    eval_sahi = SHIP_CROP_SIZE if opt.shiprs_crops else opt.sahi
+    if opt.shiprs_crops:
+        data_root = data_file.parent / data_dict.get('path', '')
+        for split in ('train', 'val'):
+            path = (data_root / data_dict[split]).resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f'ShipRSImageNet {split} annotations missing: {path}')
+            data_dict[split] = str(path)
     logger.info(colorstr('hyperparameters: ') + ', '.join(f'{k}={v}' for k, v in hyp.items()))
     save_dir, epochs, batch_size, total_batch_size, weights, rank, freeze = \
         Path(opt.save_dir), opt.epochs, opt.batch_size, opt.total_batch_size, opt.weights, opt.global_rank, opt.freeze
@@ -104,8 +124,6 @@ def train(hyp, opt, device, tb_writer=None):
     plots = not opt.evolve  # create plots
     cuda = device.type != 'cpu'
     init_seeds(2 + rank)
-    with open(opt.data) as f:
-        data_dict = yaml.load(f, Loader=yaml.SafeLoader)  # data dict
     is_coco = opt.data.endswith('coco.yaml')
 
     # Logging- Doing this before checking the dataset. Might update data_dict
@@ -285,8 +303,8 @@ def train(hyp, opt, device, tb_writer=None):
 
     # Image sizes
     gs = max(int(model.stride.max()), 32)  # grid size (max stride)
-    if opt.sahi is not None and opt.sahi % gs:
-        raise ValueError(f'--sahi must be a multiple of model stride {gs}')
+    if eval_sahi is not None and eval_sahi % gs:
+        raise ValueError(f'Crop size {eval_sahi} must be a multiple of model stride {gs}')
     nl = model.model[-1].nl  # number of detection layers (used for scaling hyp['obj'])
     imgsz, imgsz_test = [check_img_size(x, gs) for x in opt.img_size]  # verify imgsz are gs-multiples
     print(model.stride)
@@ -301,7 +319,10 @@ def train(hyp, opt, device, tb_writer=None):
         logger.info('Using SyncBatchNorm()')
 
     # Trainloader
-    if opt.sahi is not None:
+    if opt.shiprs_crops:
+        dataloader, dataset = create_shiprs_dataloader(train_path, data_dict['names'], batch_size, opt, hyp,
+                                                      training=True)
+    elif opt.sahi is not None:
         dataloader, dataset = create_patch_dataloader(train_path, opt.sahi, batch_size, gs, opt,
                                                      hyp=hyp, training=True, prefix=colorstr('train: '))
     else:
@@ -315,7 +336,12 @@ def train(hyp, opt, device, tb_writer=None):
 
     # Process 0
     if rank in [-1, 0]:
-        if opt.sahi is not None:
+        if opt.shiprs_crops:
+            testloader, val_dataset = create_shiprs_dataloader(test_path, data_dict['names'], 1, opt, hyp,
+                                                               training=False)
+            if set(dataset.sources[0][1].img_files).intersection(val_dataset.img_files):
+                raise ValueError('ShipRSImageNet training and validation splits share source images')
+        elif opt.sahi is not None:
             testloader = create_patch_dataloader(test_path, opt.sahi, 1, gs, opt,
                                                  prefix=colorstr('val: '))[0]
         else:
@@ -517,7 +543,7 @@ def train(hyp, opt, device, tb_writer=None):
                                                  compute_loss=compute_loss,
                                                  is_coco=is_coco,
                                                  v5_metric=opt.v5_metric,
-                                                 sahi=opt.sahi)
+                                                 sahi=eval_sahi)
 
             # Write
             with open(results_file, 'a') as f:
