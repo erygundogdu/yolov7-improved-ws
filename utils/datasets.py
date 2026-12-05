@@ -724,7 +724,7 @@ def hist_equalize(img, clahe=True, bgr=False):
     return cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR if bgr else cv2.COLOR_YUV2RGB)  # convert YUV image to RGB
 
 
-def load_mosaic(self, index):
+def load_mosaic(self, index, image_loader=load_image, scale_upper_extra=0.1):
     # loads images in a 4-mosaic
 
     labels4, segments4 = [], []
@@ -733,7 +733,7 @@ def load_mosaic(self, index):
     indices = [index] + random.choices(self.indices, k=3)  # 3 additional image indices
     for i, index in enumerate(indices):
         # Load image
-        img, _, (h, w) = load_image(self, index)
+        img, _, (h, w) = image_loader(self, index)
 
         # place img in img4
         if i == 0:  # top left
@@ -778,7 +778,7 @@ def load_mosaic(self, index):
                                        scale=self.hyp['scale'],
                                        shear=self.hyp['shear'],
                                        perspective=self.hyp['perspective'],
-                                       border=self.mosaic_border)  # border to remove
+                                       border=self.mosaic_border, scale_upper_extra=scale_upper_extra)
 
     return img4, labels4
 
@@ -1034,7 +1034,7 @@ def letterbox(img, new_shape=(640, 640), color=(114, 114, 114), auto=True, scale
 
 
 def random_perspective(img, targets=(), segments=(), degrees=10, translate=.1, scale=.1, shear=10, perspective=0.0,
-                       border=(0, 0)):
+                       border=(0, 0), scale_upper_extra=0.1):
     # torchvision.transforms.RandomAffine(degrees=(-10, 10), translate=(.1, .1), scale=(.9, 1.1), shear=(-10, 10))
     # targets = [cls, xyxy]
 
@@ -1056,7 +1056,7 @@ def random_perspective(img, targets=(), segments=(), degrees=10, translate=.1, s
     a = random.uniform(-degrees, degrees)
     # a += random.choice([-180, -90, 0, 90])  # add 90deg rotations to small rotations
     ########################CHANGED IT TO SCALE 1]
-    s = random.uniform(1 - scale, 1.1 + scale) 
+    s = random.uniform(1 - scale, 1 + scale_upper_extra + scale)
     # s = 2 ** random.uniform(-scale, scale)
     R[:2] = cv2.getRotationMatrix2D(angle=a, center=(0, 0), scale=s)
 

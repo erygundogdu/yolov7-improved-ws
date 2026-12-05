@@ -11,7 +11,9 @@ from tqdm import tqdm
 
 from models.experimental import attempt_load
 from utils.datasets import create_dataloader
-from utils.patch_datasets import create_patch_dataloader
+from utils.patch_datasets import create_patch_dataloader, tiled_yolo_config
+from utils.ship_crops import SIZE as SHIP_CROP_SIZE, create_shiprs_dataloader
+from utils.shiprs import annotation_path
 from utils.slicing import sliced_predictions
 from utils.general import coco80_to_coco91_class, check_dataset, check_file, check_img_size, check_requirements, \
     box_iou, non_max_suppression, scale_coords, xyxy2xywh, xywh2xyxy, set_logging, increment_path, colorstr
@@ -91,6 +93,20 @@ def test(data,
          v5_metric=False,
          small_size=None,
          sahi=None):
+    data_base = None
+    if isinstance(data, (str, Path)):
+        data_path = Path(data).resolve()
+        data_base = data_path.parent
+        is_coco = data_path.name.endswith('coco.yaml')
+        with data_path.open(encoding='utf-8-sig') as f:
+            data = yaml.safe_load(f)
+    shiprs = data.get('format') == 'shiprs_coco'
+    if shiprs and sahi is None:
+        sahi = SHIP_CROP_SIZE
+    if sahi is not None and not shiprs and data_base is not None:
+        data = tiled_yolo_config(data, data_base)
+    if conf_thres is None:
+        conf_thres = 0.001 if sahi is not None else 0.4
     if sahi is not None:
         stride = max(int(model.stride.max()), 32) if model is not None else 32
         if sahi <= 0 or sahi % stride:
@@ -115,12 +131,18 @@ def test(data,
 
         # Load model
         model = attempt_load(weights, map_location=device)  # load FP32 model
+        if shiprs:
+            model_names = [model.names[i] for i in range(len(model.names))]
+            if (single_cls and len(model_names) != 1) or (not single_cls and model_names != data['names']):
+                raise ValueError('Checkpoint classes differ from the dataset YAML. Select the matching ShipRS hierarchy.')
+            if save_json and single_cls:
+                raise ValueError('ShipRS COCO JSON output requires the original class IDs. Omit --single-cls.')
         gs = max(int(model.stride.max()), 32)  # grid size (max stride)
         if sahi is not None and sahi % gs:
             raise ValueError(f'--sahi must be a multiple of model stride {gs}')
         imgsz = check_img_size(imgsz, s=gs)  # check img_size
         
-        if trace:
+        if trace and sahi is None:
             model = TracedModel(model, device, imgsz)
 
     # Half
@@ -130,11 +152,8 @@ def test(data,
 
     # Configure
     model.eval()
-    if isinstance(data, str):
-        is_coco = data.endswith('coco.yaml')
-        with open(data) as f:
-            data = yaml.load(f, Loader=yaml.SafeLoader)
-    check_dataset(data)  # check
+    if not shiprs:
+        check_dataset(data)
     nc = 1 if single_cls else int(data['nc'])  # number of classes
     iouv = torch.linspace(0.5, 0.95, 10).to(device)  # iou vector for mAP@0.5:0.95
     niou = iouv.numel()
@@ -144,11 +163,18 @@ def test(data,
     if wandb_logger and wandb_logger.wandb and sahi is None:
         log_imgs = min(wandb_logger.log_imgs, 100)
     # Dataloader
+    shiprs_source = None
     if not training:
         if device.type != 'cpu':
             model(torch.zeros(1, 3, imgsz, imgsz).to(device).type_as(next(model.parameters())))  # run once
         task = opt.task if opt.task in ('train', 'val', 'test') else 'val'  # path to train/val/test images
-        if sahi is not None:
+        if shiprs:
+            shiprs_annotations = annotation_path(data, task, data_base or Path.cwd())
+            dataloader, dataset = create_shiprs_dataloader(shiprs_annotations, data['names'], 1, opt, None,
+                                                          training=False)
+            shiprs_source = dataset.source
+            print(f'ShipRSImageNet {task}: {len(dataset):,} original images, {sahi}x{sahi} tiles')
+        elif sahi is not None:
             dataloader = create_patch_dataloader(data[task], sahi, 1, gs, opt,
                                                 prefix=colorstr(f'{task}: '))[0]
         else:
@@ -160,7 +186,8 @@ def test(data,
     
     seen = 0
     confusion_matrix = ConfusionMatrix(nc=nc)
-    names = {k: v for k, v in enumerate(model.names if hasattr(model, 'names') else model.module.names)}
+    model_names = model.names if hasattr(model, 'names') else model.module.names
+    names = {i: model_names[i] for i in range(len(model_names))}
     coco91class = coco80_to_coco91_class()
     s = ('%20s' + '%12s' * 6) % ('Class', 'Images', 'Labels', 'P', 'R', 'mAP@.5', 'mAP@.5:.95')
     p, r, f1, mp, mr, map50, map, t0, t1 = 0., 0., 0., 0., 0., 0., 0., 0., 0.
@@ -249,12 +276,18 @@ def test(data,
             # Append to pycocotools JSON dictionary
             if save_json:
                 # [{"image_id": 42, "category_id": 18, "bbox": [258.15, 41.29, 348.26, 243.78], "score": 0.236}, ...
-                image_id = int(path.stem) if path.stem.isnumeric() else path.stem
+                if shiprs_source is not None:
+                    image_id = shiprs_source.image_ids[path]
+                else:
+                    image_id = int(path.stem) if path.stem.isnumeric() else path.stem
                 box = xyxy2xywh(predn[:, :4])  # xywh
                 box[:, :2] -= box[:, 2:] / 2  # xy center to top-left corner
                 for p, b in zip(pred.tolist(), box.tolist()):
+                    cls = int(p[5])
+                    category_id = (shiprs_source.category_ids[cls] if shiprs_source is not None
+                                   else coco91class[cls] if is_coco else cls)
                     jdict.append({'image_id': image_id,
-                                  'category_id': coco91class[int(p[5])] if is_coco else int(p[5]),
+                                  'category_id': category_id,
                                   'bbox': [round(x, 3) for x in b],
                                   'score': round(p[4], 5)})
 
@@ -303,13 +336,11 @@ def test(data,
 
     # Compute statistics
     stats = [np.concatenate(x, 0) for x in zip(*stats)]  # to numpy
+    nt = np.bincount(stats[3].astype(np.int64), minlength=nc) if stats else np.zeros(nc, dtype=np.int64)
     if len(stats) and stats[0].any():
         p, r, ap, f1, ap_class = ap_per_class(*stats, plot=plots, v5_metric=v5_metric, save_dir=save_dir, names=names)
         ap50, ap = ap[:, 0], ap.mean(1)  # AP@0.5, AP@0.5:0.95
         mp, mr, map50, map = p.mean(), r.mean(), ap50.mean(), ap.mean()
-        nt = np.bincount(stats[3].astype(np.int64), minlength=nc)  # number of targets per class
-    else:
-        nt = torch.zeros(1)
 
     # Print results
     pf = '%20s' + '%12i' * 2 + '%12.3g' * 4  # print format
@@ -348,7 +379,7 @@ def test(data,
             print(small_pf % (name, seen, count, *formatted))
 
     # Print speeds
-    t = tuple(x / seen * 1E3 for x in (t0, t1, t0 + t1)) + (imgsz, imgsz, batch_size)  # tuple
+    t = tuple(x / seen * 1E3 for x in (t0, t1, t0 + t1)) + (imgsz, imgsz, 1 if sahi is not None else batch_size)
     if not training:
         print('Speed: %.1f/%.1f/%.1f ms inference/NMS/total per %gx%g image at batch-size %g' % t)
 
@@ -364,7 +395,7 @@ def test(data,
     # Save JSON
     if save_json and len(jdict):
         w = Path(weights[0] if isinstance(weights, list) else weights).stem if weights is not None else ''  # weights
-        anno_json = './coco/annotations/instances_val2017.json'  # annotations json
+        anno_json = str(shiprs_annotations) if shiprs_source is not None else './coco/annotations/instances_val2017.json'
         pred_json = str(save_dir / f"{w}_predictions.json")  # predictions json
         print('\nEvaluating pycocotools mAP... saving %s...' % pred_json)
         with open(pred_json, 'w') as f:
@@ -402,12 +433,17 @@ if __name__ == '__main__':
     parser.add_argument('--data', type=str, default='data/coco.yaml', help='*.data path')
     parser.add_argument('--batch-size', type=int, default=6, help='size of each image batch')
     parser.add_argument('--img-size', type=int, default=640, help='inference size (pixels)')
-    parser.add_argument('--sahi', type=int, default=None, metavar='SIZE',
-                        help='evaluate native-resolution images using overlapping SIZE-pixel tiles')
-    parser.add_argument('--conf-thres', type=float, default=0.4, help='object confidence threshold')
+    tile_options = parser.add_mutually_exclusive_group()
+    tile_options.add_argument('--sahi', type=int, default=None, metavar='SIZE',
+                              help='evaluate native-resolution images using overlapping SIZE-pixel tiles')
+    tile_options.add_argument('--tile', dest='sahi', action='store_const', const=SHIP_CROP_SIZE,
+                              help='evaluate with overlapping 640px tiles (automatic for ShipRSImageNet)')
+    parser.add_argument('--conf-thres', type=float, default=None,
+                        help='object confidence threshold (default: 0.001 for tiled evaluation, otherwise 0.4)')
     parser.add_argument('--iou-thres', type=float, default=0.45, help='IOU threshold for NMS')
     parser.add_argument('--task', default='val', help='train, val, test, speed or study')
     parser.add_argument('--device', default='', help='cuda device, i.e. 0 or 0,1,2,3 or cpu')
+    parser.add_argument('--workers', type=int, default=0, help='dataloader workers for tiled evaluation')
     parser.add_argument('--single-cls', action='store_true', help='treat as single-class dataset')
     parser.add_argument('--augment', action='store_true', help='augmented inference')
     parser.add_argument('--verbose', action='store_true', help='report mAP by class')

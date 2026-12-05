@@ -21,7 +21,33 @@ Run the commands below from the repository root. Replace example dataset and
 checkpoint paths with your own. Detector dataset YAML files describe image paths,
 class count, and class names; the images and labels must be supplied separately.
 
-### On-demand native-resolution patch training
+### Overlapping 640-pixel tile training and testing
+
+Add `--tile` to train on the complete grid of each source image. The grid has
+20% nominal overlap and includes the right and bottom edges. The loader clips
+boxes to each visible tile, keeps background tiles, and pads short dimensions
+to 640 pixels. Images are decoded on demand at their original scale. The
+dataset YAML can point to standard YOLO images and box labels or to the
+official ShipRSImageNet split annotations.
+
+```powershell
+python train.py --tile --data data/shiprsimagenet-level2.yaml --weights yolov7.pt --hyp data/hyp.scratch.p5.yaml --batch-size 8 --device 0 --name shiprs_l2_tiles
+python test.py --tile --data data/shiprsimagenet-level2.yaml --weights runs/train/shiprs_l2_tiles/weights/best.pt --task test --device 0
+```
+
+Use the same dataset YAML for training and testing so the checkpoint and test
+labels use the same class hierarchy. For other YOLO datasets, set `--data` to
+your YAML and `--task` to the split you want to score.
+
+During training, `--hyp` controls HSV jitter, flips, rotation, translation,
+scale, shear, perspective, Mosaic, and MixUp on the tiles. Polygon-based
+Copy-Paste and paste-in are unavailable for this horizontal-box loader.
+Validation and testing use unaugmented originals. Predictions from overlapping
+tiles are mapped back to source coordinates and merged before scoring, so each
+source annotation counts once. For ShipRSImageNet, `test.py` enables 640-pixel
+tiling automatically.
+
+### Instance-centered patch training
 
 Keep the dataset YAML pointed at the original images and YOLO labels. Add
 `--sahi 640` to enable patch training and full-image sliced validation:
@@ -30,8 +56,7 @@ Keep the dataset YAML pointed at the original images and YOLO labels. Add
 python train.py --weights "student.pt" --data "data/BARTIN_GEMI_SPLIT/data.yaml" --hyp "data/hyp.scratch.p5.yaml" --batch-size 16 --sahi 640
 ```
 
-Without `--sahi`, training and validation use the existing dataloaders. In patch
-mode, the size overrides both `--img-size` values and must be a positive multiple
+In this mode, the size overrides both `--img-size` values and must be a positive multiple
 of the model stride. No cropped image dataset is written.
 
 - Each epoch visits each original once. Large annotated sources contribute crops

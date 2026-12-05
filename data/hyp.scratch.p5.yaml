@@ -1,4 +1,4 @@
-lr0: 0.005  # initial learning rate (SGD=1E-2, Adam=1E-3)
+lr0: 0.001  # initial learning rate (SGD=1E-2, Adam=1E-3)
 lrf: 0.1  # final OneCycleLR learning rate (lr0 * lrf)
 momentum: 0.937  # SGD momentum/Adam beta1
 weight_decay: 0.0005  # optimizer weight decay 5e-4
@@ -28,5 +28,5 @@ mosaic: 0.0  # image mosaic (probability)
 mixup: 0.0  # image mixup (probability)
 copy_paste: 0.0  # image copy paste (probability)
 paste_in: 0.0  # image copy paste (probability), use 0 for faster training
-loss_ota: 1 # use ComputeLossOTA, use 0 for faster training
+loss_ota: 0 # use ComputeLossOTA, use 0 for faster training
 autobalance : 1.0

@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from utils.patch_datasets import PatchLoader, PatchSources, crop_labels, identity, pixel_labels
+from utils.patch_datasets import PatchLoader, PatchSources, TileDataset, crop_labels, identity, pixel_labels
 from utils.slicing import slice_windows, sliced_predictions
 
 
@@ -85,6 +85,29 @@ class PatchLoadingTests(unittest.TestCase):
         result = crop_labels(boxes, 200, 200, 640, 640, 640, (0, 0))
         self.assertEqual(len(result), 2)
         np.testing.assert_allclose(result[1, 1:], [570/640, 300/640, 140/640, 200/640])
+
+    def test_grid_tiles_cover_wide_source_and_apply_flips_to_padded_tiles(self):
+        path, _ = self.image('wide.png', 200, 1200)
+        labels = np.array([[0, .5, .3, 1/6, .2]], np.float32)
+        dataset = TileDataset(Source([path], [labels], [(1200, 200)]), 640, {'fliplr': 1, 'flipud': 1})
+        self.assertEqual(len(dataset), 3)
+        image, target, _, _ = dataset[-1]
+        self.assertEqual(tuple(image.shape), (3, 640, 640))
+        self.assertTrue((image[:, :220] == 114).all())
+        np.testing.assert_allclose(target[0, 2:], [1 - 70/640, 1 - 280/640, 140/640, 40/640], atol=1e-7)
+        np.testing.assert_allclose(dataset.labels[-1][0, 1:], [70/640, 280/640, 140/640, 40/640], atol=1e-7)
+
+    def test_mosaic_and_mixup_keep_square_tiles_and_valid_boxes(self):
+        path, _ = self.image('square.png', 640, 640)
+        labels = np.array([[0, .5, .5, .45, .45]], np.float32)
+        source = Source([path], [labels], [(640, 640)])
+        tile, target, _, _ = TileDataset(source, 640, {'mixup': 1})[0]
+        self.assertEqual(tuple(tile.shape), (3, 640, 640))
+        self.assertEqual(len(target), 2)
+        tile, target, _, _ = TileDataset(source, 640, {'mixup': 1, 'mosaic': 1})[0]
+        self.assertEqual(tuple(tile.shape), (3, 640, 640))
+        self.assertGreater(len(target), 0)
+        self.assertTrue(((target[:, 2:] >= 0) & (target[:, 2:] <= 1)).all())
 
     def test_instance_quota_backgrounds_and_batch_carry(self):
         paths, labels = [], []

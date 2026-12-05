@@ -12,7 +12,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from utils.datasets import LoadImagesAndLabels, augment_hsv
-from utils.patch_datasets import PatchSources, crop_labels, pixel_labels
+from utils.patch_datasets import PatchSources, crop_labels, pixel_labels, tile_training_loader
 from utils.shiprs import clipped_box, read_annotations
 from utils.slicing import pad_tile, slice_windows
 
@@ -117,6 +117,8 @@ class ShipRSDetectionSource:
                         for category in data['categories'] if category['name'] in class_ids}
         if len(category_ids) != len(names):
             raise ValueError(f'Configured class names do not match the categories in {annotation_path}')
+        self.category_ids = {class_id: category_id for category_id, class_id in category_ids.items()}
+        self.image_ids = {}
         by_image = defaultdict(list)
         for annotation in data['annotations']:
             by_image[annotation['image_id']].append(annotation)
@@ -141,6 +143,7 @@ class ShipRSDetectionSource:
                 labels.append([0 if single_cls else class_id, (x1+x2)/(2*w), (y1+y2)/(2*h),
                                (x2-x1)/w, (y2-y1)/h])
             self.img_files.append(str(path))
+            self.image_ids[Path(path)] = image['id']
             self.shapes.append((w, h))
             self.labels.append(np.asarray(labels, dtype=np.float32).reshape(-1, 5))
             self.all_boxes.append(np.asarray(boxes, dtype=np.float32).reshape(-1, 4))
@@ -448,8 +451,10 @@ def create_ship_dataloader(batch_size, stride, opt, hyp, split='train'):
     return loader, dataset
 
 
-def create_shiprs_dataloader(annotation_path, names, batch_size, opt, hyp, training):
+def create_shiprs_dataloader(annotation_path, names, batch_size, opt, hyp, training, tiled=False):
     source = ShipRSDetectionSource(annotation_path, names, single_cls=opt.single_cls)
+    if training and tiled:
+        return tile_training_loader(source, SIZE, batch_size, opt, hyp)
     if training:
         dataset = ShipCrops([('shiprs', source, None)], hyp)
     else:

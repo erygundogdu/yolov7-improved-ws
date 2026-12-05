@@ -39,13 +39,12 @@ def sliced_predictions(model, image, size, device, half, conf, iou, augment=Fals
         detections = non_max_suppression(raw, conf, iou, classes=classes,
                                          agnostic=agnostic, multi_label=True)[0]
         if len(detections):
-            detections[:, [0, 2]] += x0 - px
-            detections[:, [1, 3]] += y0 - py
-            detections[:, :4] = torch.minimum(detections[:, :4].clamp(min=0),
-                                             detections.new_tensor([w, h, w, h]))
+            detections = detections.float()
+            detections[:, [0, 2]] = (detections[:, [0, 2]] - px).clamp(0, x1 - x0) + x0
+            detections[:, [1, 3]] = (detections[:, [1, 3]] - py).clamp(0, y1 - y0) + y0
             detections = detections[(detections[:, 2] > detections[:, 0]) &
                                     (detections[:, 3] > detections[:, 1])]
-            predictions.append(detections.float())
+            predictions.append(detections)
     if not predictions:
         return torch.zeros((0, 6), device=device)
     predictions = torch.cat(predictions)

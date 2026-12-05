@@ -26,8 +26,9 @@ from models.experimental import attempt_load
 from models.yolo import Model
 from utils.autoanchor import check_anchors
 from utils.datasets import create_dataloader
-from utils.patch_datasets import create_patch_dataloader
+from utils.patch_datasets import create_patch_dataloader, tiled_yolo_config
 from utils.ship_crops import SIZE as SHIP_CROP_SIZE, create_shiprs_dataloader
+from utils.shiprs import annotation_path
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr, freeze_bn
@@ -59,12 +60,16 @@ def meta_neck_pre_hook(*args, **kwargs):
 def configure_training_options(opt):
     if not hasattr(opt, 'sahi'):
         opt.sahi = None
+    if not hasattr(opt, 'tile'):
+        opt.tile = False
     shiprs_crops = getattr(opt, 'shiprs_crops', False)
+    if opt.tile and opt.sahi is not None:
+        raise ValueError('--tile and --sahi select different training strategies')
     if shiprs_crops and opt.sahi is not None:
         raise ValueError('ShipRSImageNet crop mode already uses native 640px tiles; omit --sahi')
-    crop_size = SHIP_CROP_SIZE if shiprs_crops else opt.sahi
+    crop_size = SHIP_CROP_SIZE if shiprs_crops or opt.tile else opt.sahi
     if crop_size is not None:
-        mode = 'ShipRSImageNet crop mode' if shiprs_crops else '--sahi'
+        mode = '--tile' if opt.tile else 'ShipRSImageNet crop mode' if shiprs_crops else '--sahi'
         if crop_size <= 0:
             raise ValueError('--sahi must be a positive crop size')
         if getattr(opt, 'global_rank', -1) != -1:
@@ -95,14 +100,12 @@ def train(hyp, opt, device, tb_writer=None):
         data_dict = yaml.safe_load(f)
     opt.shiprs_crops = data_dict.get('format') == 'shiprs_coco'
     configure_training_options(opt)
-    eval_sahi = SHIP_CROP_SIZE if opt.shiprs_crops else opt.sahi
+    eval_sahi = SHIP_CROP_SIZE if opt.shiprs_crops or opt.tile else opt.sahi
     if opt.shiprs_crops:
-        data_root = data_file.parent / data_dict.get('path', '')
         for split in ('train', 'val'):
-            path = (data_root / data_dict[split]).resolve()
-            if not path.is_file():
-                raise FileNotFoundError(f'ShipRSImageNet {split} annotations missing: {path}')
-            data_dict[split] = str(path)
+            data_dict[split] = str(annotation_path(data_dict, split, data_file.parent))
+    elif opt.tile:
+        data_dict = tiled_yolo_config(data_dict, data_file.parent)
     logger.info(colorstr('hyperparameters: ') + ', '.join(f'{k}={v}' for k, v in hyp.items()))
     save_dir, epochs, batch_size, total_batch_size, weights, rank, freeze = \
         Path(opt.save_dir), opt.epochs, opt.batch_size, opt.total_batch_size, opt.weights, opt.global_rank, opt.freeze
@@ -321,7 +324,10 @@ def train(hyp, opt, device, tb_writer=None):
     # Trainloader
     if opt.shiprs_crops:
         dataloader, dataset = create_shiprs_dataloader(train_path, data_dict['names'], batch_size, opt, hyp,
-                                                      training=True)
+                                                      training=True, tiled=opt.tile)
+    elif opt.tile:
+        dataloader, dataset = create_patch_dataloader(train_path, SHIP_CROP_SIZE, batch_size, gs, opt,
+                                                     hyp=hyp, training=True, prefix=colorstr('train: '), tiled=True)
     elif opt.sahi is not None:
         dataloader, dataset = create_patch_dataloader(train_path, opt.sahi, batch_size, gs, opt,
                                                      hyp=hyp, training=True, prefix=colorstr('train: '))
@@ -330,7 +336,10 @@ def train(hyp, opt, device, tb_writer=None):
                                                 hyp=hyp, augment=True, cache=opt.cache_images, rect=opt.rect, rank=rank,
                                                 world_size=opt.world_size, workers=opt.workers,
                                                 image_weights=opt.image_weights, quad=opt.quad, prefix=colorstr('train: '))
-    mlc = np.concatenate(dataset.labels, 0)[:, 0].max()  # max label class
+    train_labels = np.concatenate(dataset.labels, 0)
+    if not len(train_labels):
+        raise ValueError('Training split has no usable object annotations')
+    mlc = train_labels[:, 0].max()  # max label class
     nb = len(dataloader)  # number of batches
     assert mlc < nc, 'Label class %g exceeds nc=%g in %s. Possible class labels are 0-%g' % (mlc, nc, opt.data, nc - 1)
 
@@ -339,10 +348,11 @@ def train(hyp, opt, device, tb_writer=None):
         if opt.shiprs_crops:
             testloader, val_dataset = create_shiprs_dataloader(test_path, data_dict['names'], 1, opt, hyp,
                                                                training=False)
-            if set(dataset.sources[0][1].img_files).intersection(val_dataset.img_files):
+            train_images = dataset.img_files if opt.tile else dataset.sources[0][1].img_files
+            if set(train_images).intersection(val_dataset.img_files):
                 raise ValueError('ShipRSImageNet training and validation splits share source images')
-        elif opt.sahi is not None:
-            testloader = create_patch_dataloader(test_path, opt.sahi, 1, gs, opt,
+        elif eval_sahi is not None:
+            testloader = create_patch_dataloader(test_path, eval_sahi, 1, gs, opt,
                                                  prefix=colorstr('val: '))[0]
         else:
             testloader = create_dataloader(test_path, imgsz_test, batch_size * 2, gs, opt,  # testloader
@@ -351,8 +361,7 @@ def train(hyp, opt, device, tb_writer=None):
                                            pad=0.5, prefix=colorstr('val: '))[0]
 
         if not opt.resume:
-            labels = np.concatenate(dataset.labels, 0)
-            c = torch.tensor(labels[:, 0])  # classes
+            c = torch.tensor(train_labels[:, 0])  # classes
             # cf = torch.bincount(c.long(), minlength=nc) + 1.  # frequency
             # model._initialize_biases(cf.to(device))
             if plots:
@@ -626,7 +635,7 @@ def train(hyp, opt, device, tb_writer=None):
                                           plots=False,
                                           is_coco=is_coco,
                                           v5_metric=opt.v5_metric,
-                                          sahi=opt.sahi)
+                                          sahi=eval_sahi)
 
         # Strip optimizers
         final = best if best.exists() else last  # final model
@@ -657,6 +666,8 @@ if __name__ == '__main__':
     parser.add_argument('--img-size', nargs='+', type=int, default=[640, 640], help='[train, test] image sizes')
     parser.add_argument('--sahi', type=int, default=None, metavar='SIZE',
                         help='native-resolution on-demand patch training and sliced validation (e.g. --sahi 640)')
+    parser.add_argument('--tile', action='store_true',
+                        help='train on a complete grid of overlapping native 640px tiles and validate on tiled originals')
     parser.add_argument('--rect', action='store_true', help='rectangular training')
     parser.add_argument('--resume', nargs='?', const=True, default=False, help='resume most recent training')
     parser.add_argument('--nosave', action='store_true', help='only save final checkpoint')
@@ -700,6 +711,8 @@ if __name__ == '__main__':
                           if hasattr(opt, name)}
     if opt.sahi is not None:
         training_overrides['sahi'] = opt.sahi
+    if opt.tile:
+        training_overrides['tile'] = True
     if opt.kd_flag:
         training_overrides['kd_flag'] = True
 

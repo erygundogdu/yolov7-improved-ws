@@ -2,6 +2,7 @@
 import logging
 import math
 import random
+from pathlib import Path
 from types import SimpleNamespace
 
 import cv2
@@ -9,10 +10,32 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from utils.datasets import LoadImagesAndLabels, augment_hsv
+from utils.datasets import LoadImagesAndLabels, augment_hsv, load_mosaic, random_perspective
+from utils.general import xyxy2xywh
 from utils.slicing import pad_tile, slice_windows
 
 LOGGER = logging.getLogger(__name__)
+
+
+def tiled_yolo_config(data, yaml_dir):
+    """Accept YOLO YAMLs with a dataset root and names keyed by class ID."""
+    data = data.copy()
+    if data.get('path'):
+        root = Path(yaml_dir) / data['path']
+        for split in ('train', 'val', 'test'):
+            paths = data.get(split)
+            if isinstance(paths, list):
+                data[split] = [str(root / path) for path in paths]
+            elif paths:
+                data[split] = str(root / paths)
+    if isinstance(data.get('names'), dict):
+        names = {int(index): name for index, name in data['names'].items()}
+        if set(names) != set(range(len(names))):
+            raise ValueError('YOLO class names must use consecutive IDs starting at zero')
+        data['names'] = [names[index] for index in range(len(names))]
+    if 'names' in data:
+        data.setdefault('nc', len(data['names']))
+    return data
 
 
 def pixel_labels(labels, width, height):
@@ -36,6 +59,90 @@ def crop_labels(labels, x, y, width, height, size, padding):
         wh = result[:, 3:5] - result[:, 1:3]
         result[:, 1:3], result[:, 3:5] = xy / size, wh / size
     return result
+
+
+class TileDataset(Dataset):
+    """A complete grid of overlapping, native-resolution training tiles."""
+    def __init__(self, source, size, hyp):
+        self.img_size = size
+        self.hyp = dict.fromkeys(('degrees', 'translate', 'scale', 'shear', 'perspective',
+                                  'hsv_h', 'hsv_s', 'hsv_v', 'fliplr', 'flipud',
+                                  'mosaic', 'mixup', 'copy_paste', 'paste_in'), 0.0)
+        self.hyp.update(hyp or {})
+        self.geometry = {key: self.hyp[key] for key in ('degrees', 'translate', 'scale', 'shear', 'perspective')}
+        self.hsv = tuple(self.hyp[key] for key in ('hsv_h', 'hsv_s', 'hsv_v'))
+        if self.hyp['copy_paste'] or self.hyp['paste_in']:
+            LOGGER.warning('Tile training uses boxes only. Set copy_paste and paste_in to 0.')
+        self.mosaic_border = (-(size // 2),) * 2
+        self.samples, self.img_files, self.labels = [], [], []
+        for path, labels, (width, height) in zip(source.img_files, source.labels, source.shapes):
+            w, h = int(width), int(height)
+            boxes = pixel_labels(labels, w, h)
+            for x, y, x2, y2 in slice_windows(h, w, size):
+                cw, ch = x2 - x, y2 - y
+                self.samples.append((w, h, x, y, x2, y2))
+                self.img_files.append(path)
+                self.labels.append(crop_labels(boxes, x, y, cw, ch, size, ((size-cw)//2, (size-ch)//2)))
+        self.indices = range(len(self.labels))
+        self.segments = [[] for _ in self.indices]  # Tile targets are horizontal boxes.
+        self.shapes = np.full((len(self), 2), size, dtype=np.float64)
+        LOGGER.info('Tile training: %d source images, %d overlapping %dx%d tiles (%d background).',
+                    len(source.img_files), len(self), size, size, sum(not len(labels) for labels in self.labels))
+
+    def __len__(self):
+        return len(self.samples)
+
+    def read_tile(self, index):
+        w, h, x, y, x2, y2 = self.samples[index]
+        path = self.img_files[index]
+        image = cv2.imread(path)
+        if image is None:
+            raise OSError(f'Cannot decode {path}')
+        if image.shape[:2] != (h, w):
+            raise ValueError(f'Image dimensions do not match the dataset metadata: {path}')
+        tile, _ = pad_tile(image[y:y2, x:x2], self.img_size)
+        return tile, tile.shape[:2], tile.shape[:2]
+
+    def geometric_sample(self, index):
+        if random.random() < self.hyp['mosaic']:
+            image, labels = load_mosaic(self, index, TileDataset.read_tile, scale_upper_extra=0)
+        else:
+            image, _, _ = self.read_tile(index)
+            if not any(self.geometry.values()):
+                return image, self.labels[index].copy()
+            labels = pixel_labels(self.labels[index], self.img_size, self.img_size)
+            image, labels = random_perspective(image, labels, scale_upper_extra=0, **self.geometry)
+        labels[:, 1:5] = xyxy2xywh(labels[:, 1:5]) / self.img_size
+        return image, labels
+
+    def __getitem__(self, index):
+        image, labels = self.geometric_sample(index)
+        if random.random() < self.hyp['mixup']:
+            other, other_labels = self.geometric_sample(random.randrange(len(self)))
+            ratio = np.random.beta(8.0, 8.0)
+            image = cv2.addWeighted(image, ratio, other, 1 - ratio, 0)
+            labels = np.concatenate((labels, other_labels))
+        if any(self.hsv):
+            augment_hsv(image, *self.hsv)
+        if random.random() < self.hyp['fliplr']:
+            image = np.fliplr(image)
+            labels[:, 1] = 1 - labels[:, 1]
+        if random.random() < self.hyp['flipud']:
+            image = np.flipud(image)
+            labels[:, 2] = 1 - labels[:, 2]
+        target = torch.zeros((len(labels), 6))
+        target[:, 1:] = torch.from_numpy(labels)
+        tensor = torch.from_numpy(np.ascontiguousarray(image[:, :, ::-1].transpose(2, 0, 1)))
+        return tensor, target, self.img_files[index], None
+
+
+def tile_training_loader(source, size, batch_size, opt, hyp):
+    dataset = TileDataset(source, size, hyp)
+    workers = min(opt.workers, 2)
+    kwargs = dict(num_workers=workers, collate_fn=LoadImagesAndLabels.collate_fn)
+    if workers:
+        kwargs.update(prefetch_factor=1, persistent_workers=True)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=True, **kwargs), dataset
 
 
 class PatchSources(Dataset):
@@ -167,9 +274,11 @@ class PatchLoader:
             yield LoadImagesAndLabels.collate_fn(batch)
 
 
-def create_patch_dataloader(path, size, batch_size, stride, opt, hyp=None, training=False, prefix=''):
-    source = LoadImagesAndLabels(path, size, batch_size, augment=training, hyp=hyp,
+def create_patch_dataloader(path, size, batch_size, stride, opt, hyp=None, training=False, prefix='', tiled=False):
+    source = LoadImagesAndLabels(path, size, batch_size, augment=training and not tiled, hyp=hyp,
                                 cache_images=False, single_cls=opt.single_cls, stride=stride, prefix=prefix)
+    if training and tiled:
+        return tile_training_loader(source, size, batch_size, opt, hyp)
     dataset = PatchSources(source, size, training)
     workers = min(getattr(opt, 'workers', 2), 2)
     kwargs = dict(num_workers=workers, pin_memory=False)

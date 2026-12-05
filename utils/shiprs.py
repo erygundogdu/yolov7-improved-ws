@@ -2,6 +2,15 @@
 import json
 
 
+def annotation_path(config, split, base):
+    if not config.get(split):
+        raise ValueError(f'ShipRSImageNet configuration is missing the {split} split')
+    path = (base / config.get('path', '') / config[split]).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f'ShipRSImageNet {split} annotations missing: {path}')
+    return path
+
+
 def read_annotations(path):
     with path.open(encoding='utf-8-sig') as file:
         return json.load(file)
